@@ -1,6 +1,5 @@
 import datetime as dt
 import hashlib
-import heapq
 import math
 import os
 import re
@@ -9,7 +8,7 @@ import threading
 from zoneinfo import ZoneInfo
 
 from .config import SOURCES
-from .store import unpack_embedding
+from .vector_index import cache_for, mmr_rerank
 
 
 class Embeddings:
@@ -205,19 +204,46 @@ STOP = {
 }
 
 
-def search(store, model, query, k=12, source="", app="", start=None, end=None):
+def search(
+    store,
+    model,
+    query,
+    k=12,
+    source="",
+    app="",
+    start=None,
+    end=None,
+    strategy="hybrid",
+    diversity=0.0,
+):
     if not isinstance(query, str) or not query.strip() or len(query) > 2000:
         raise ValueError("Query must contain 1–2000 characters")
+    if strategy not in {"hybrid", "fts_only", "vector_only"}:
+        raise ValueError("Unknown retrieval strategy")
+    diversity = float(diversity or 0.0)
+    if not 0.0 <= diversity <= 0.9:
+        raise ValueError("Diversity must be between 0.0 and 0.9")
     k = max(1, min(int(k), 200))
     start0, end0 = time_bounds(query, store.settings()["timezone"])
     start = start or start0
     end = end or end0
     if source and source not in SOURCES:
         raise ValueError("Unknown source")
+    inferred_source = ""
     if not source:
-        source = next(
-            (s for s in SOURCES if re.search(r"\b" + re.escape(s) + r"\b", query.lower())), ""
+        inferred_source = next(
+            (s for s in sorted(SOURCES) if re.search(r"\b" + re.escape(s) + r"\b", query.lower())),
+            "",
         )
+        source = inferred_source
+    res = _search_impl(store, model, query, k, source, app, start, end, strategy, diversity)
+    if not res["results"] and inferred_source:
+        # Relax auto-inferred source filter if no events matched (e.g. a file note mentioning "gmail").
+        res = _search_impl(store, model, query, k, "", app, start, end, strategy, diversity)
+    return res
+
+
+def _search_impl(store, model, query, k, source, app, start, end, strategy, diversity):
     where = []
     args = []
     for cond, val in [
@@ -267,7 +293,7 @@ def search(store, model, query, k=12, source="", app="", start=None, end=None):
                 },
             }
         lexical = []
-        if fts:
+        if fts and strategy != "vector_only":
             lexical = store.db.execute(
                 "SELECT e.* FROM events_fts JOIN events e ON e.id=events_fts.rowid WHERE events_fts MATCH ? AND "
                 + clause
@@ -282,30 +308,24 @@ def search(store, model, query, k=12, source="", app="", start=None, end=None):
         candidates.update({r["id"]: r for r in lexical})
         scores = {r["id"]: 1 / (40 + i) for i, r in enumerate(lexical)}
         mode = "keyword"
-        try:
-            if qvec is None:
-                raise ValueError("Embedding model unavailable")
-            vectors = store.db.execute(
-                "SELECT c.event_id,c.embedding FROM event_chunks c JOIN events e ON e.id=c.event_id WHERE c.version=? AND "
-                + clause
-                + " AND e.id IN (SELECT e.id FROM events e WHERE "
-                + clause
-                + " ORDER BY e.id DESC LIMIT 5000)",
-                [model.version] + args + args,
-            ).fetchall()
-            best = {}
-            for eid, blob in vectors:
-                v = unpack_embedding(blob)
-                if v and len(v) == len(qvec):
-                    score = sum(a * b for a, b in zip(v, qvec))
-                    if score >= 0.15:
-                        best[eid] = max(best.get(eid, -1), score)
-            for rank, (eid, _) in enumerate(heapq.nlargest(200, best.items(), key=lambda x: x[1])):
-                scores[eid] = scores.get(eid, 0) + 1 / (40 + rank)
-            mode = "hybrid" if lexical else "semantic"
-        except Exception:
-            pass  # Full text and chronological retrieval remain available offline.
-        ordered = sorted(scores, key=scores.get, reverse=True)[:k]
+        vc = cache_for(store)
+        if strategy != "fts_only":
+            try:
+                if qvec is None:
+                    raise ValueError("Embedding model unavailable")
+                allowed_ids = set(candidates) if where else None
+                ranked_vecs = vc.score(store, model.version, qvec, allowed_ids=allowed_ids)
+                for rank, (eid, _) in enumerate(ranked_vecs):
+                    scores[eid] = scores.get(eid, 0) + 1 / (40 + rank)
+                mode = "hybrid" if lexical else "semantic"
+            except Exception:
+                pass  # Full text and chronological retrieval remain available offline.
+        ordered_all = sorted(scores, key=scores.get, reverse=True)
+        ordered = (
+            mmr_rerank(ordered_all, scores, candidates, vc, k, diversity=diversity)
+            if diversity > 0
+            else ordered_all[:k]
+        )
         results = [
             dict(store.public_event(candidates[eid]), score=round(scores[eid], 6))
             for eid in ordered
@@ -319,6 +339,7 @@ def search(store, model, query, k=12, source="", app="", start=None, end=None):
             "candidates": len(candidates),
             "candidate_limit": 5000,
             "mode": mode,
+            "diversity": diversity,
             "start": start,
             "end": end,
         },

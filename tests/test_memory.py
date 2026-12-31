@@ -199,3 +199,34 @@ def test_morning_bounds():
         dt.datetime(2026, 11, 1, 12, tzinfo=dt.timezone.utc),
     )
     assert (start, end) == ("2026-10-31 06:00:00", "2026-10-31 12:00:00")
+
+
+def test_auto_inferred_source_falls_back_when_empty(store):
+    eid = store.ingest(
+        {
+            "event_type": "file",
+            "source_event_id": "design-doc",
+            "content": "Design note on gmail draft reconciliation",
+        }
+    )["id"]
+    model = Embeddings(demo=True)
+    enrich_once(store, model)
+    # Implicit source word "gmail" falls back when no gmail events match:
+    res = search(store, model, "gmail draft reconciliation")
+    assert res["results"] and res["results"][0]["id"] == eid
+    # Explicit source filter is NEVER relaxed:
+    explicit = search(store, model, "gmail draft reconciliation", source="gmail")
+    assert explicit["results"] == []
+
+
+def test_insights_and_audit_log(store):
+    store.ingest({"event_type": "command", "source_event_id": "c1", "content": "go test ./..."})
+    store.ingest({"event_type": "error", "source_event_id": "e1", "content": "database locked"})
+    enrich_once(store, Embeddings(demo=True))
+    data = store.insights(days=14)
+    assert data["embedding_coverage"]["total"] == 2
+    assert data["embedding_coverage"]["ready"] == 2
+    assert data["embedding_coverage"]["percent_ready"] == 100.0
+    assert data["budget"]["daily_call_limit"] == 20
+    assert len(data["by_source"]) == 2
+    assert store.audit_log(limit=10) == {"events": []}

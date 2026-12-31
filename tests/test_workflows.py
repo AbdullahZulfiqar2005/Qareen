@@ -250,3 +250,84 @@ def test_sync_skips_unsent_drafts_and_commits_after_events(store):
     assert store.events()["total"] == 1
     assert store.db.execute("SELECT cursor FROM connector_cursors").fetchone()[0] == "50"
     assert store.db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_local_ollama_provider_allows_zero_cloud_egress(store, monkeypatch):
+    import io
+    import json
+
+    monkeypatch.setenv("QAREEN_LLM_PROVIDER", "ollama")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("QAREEN_LLM_API_KEY", raising=False)
+    eid = incoming(store)
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(json.dumps(payload).encode())
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=45):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        body = json.loads(req.data.decode())
+        captured["model"] = body["model"]
+        return FakeResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "content": f"Local reply citing [event:{eid}].",
+                                    "evidence_ids": [eid],
+                                    "abstain": False,
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 25},
+            }
+        )
+
+    provider = ModelProvider(store, urlopen=fake_urlopen)
+    assert provider.is_local() is True
+    assert provider.describe() == {
+        "provider": "ollama",
+        "model": "llama3.2",
+        "local": True,
+        "configured": True,
+    }
+    # Works even though cloud_sources is empty and no API key is set.
+    out = provider.generate("reply", [store.get_event(eid)])
+    assert out["abstain"] is False
+    assert out["evidence_ids"] == [eid]
+    assert captured["url"] == "http://127.0.0.1:11434/v1/chat/completions"
+    assert "Authorization" not in captured["headers"]
+    assert captured["model"] == "llama3.2"
+    row = store.db.execute("SELECT status,input_tokens,output_tokens FROM usage").fetchone()
+    assert tuple(row) == ("ok", 120, 25)
+
+
+def test_openai_compatible_rejects_insecure_remote_http(store, monkeypatch):
+    monkeypatch.setenv("QAREEN_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("QAREEN_LLM_BASE_URL", "http://example.com/v1")
+    monkeypatch.setenv("QAREEN_LLM_API_KEY", "test-key")
+    store.update_settings({"cloud_sources": ["gmail"]})
+    with pytest.raises(ValueError, match="https://"):
+        ModelProvider(store).generate("reply", [store.get_event(incoming(store))])
+
+
+def test_unknown_llm_provider_rejected(store, monkeypatch):
+    monkeypatch.setenv("QAREEN_LLM_PROVIDER", "nonexistent")
+    with pytest.raises(ValueError, match="Unknown QAREEN_LLM_PROVIDER"):
+        ModelProvider(store).generate("reply", [store.get_event(incoming(store))])

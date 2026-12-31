@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+node_modules
+demo
+website
+*.db
+*.db-shm
+*.db-wal
+*.token
+*.pdf
+.env
+qareen

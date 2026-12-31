@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import os
+import queue
 import signal
 import struct
 import threading
@@ -13,10 +14,14 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from qareen_core.bus import EventBus
 from qareen_core.config import data_dir, token
+from qareen_core.crypto import export_vault, restore_vault
 from qareen_core.gmail import Gmail
 from qareen_core.retrieval import Embeddings, enrich_once, initialize_chunks, search, time_bounds
+from qareen_core.sessions import correlate_incident, reconstruct_sessions
 from qareen_core.store import Store
+from qareen_core.vector_index import cache_for
 from qareen_core.workflows import ModelProvider, Proposals, run_job
 
 
@@ -47,6 +52,7 @@ class Service:
         self.store.recover_exports()
         self.proposals = Proposals(self.store)
         self.gmail = Gmail(self.store)
+        self.bus = EventBus(max_subscribers=4, queue_size=32)
         self.stop_event = threading.Event()
         self.workers = []
         self.health = {"embeddings": "pending", "gmail": "disabled"}
@@ -101,6 +107,7 @@ class Service:
 
     def close(self):
         self.stop_event.set()
+        self.bus.close()
         for worker in self.workers:
             worker.join(timeout=50)
         self.store.close()
@@ -122,16 +129,22 @@ class Service:
                     " Documentation below describes possible fixes, not your past actions."
                 )
             return result
-        allowed = set(self.store.settings()["cloud_sources"])
-        shareable = [e for e in evidence if e["event_type"] in allowed]
-        result["coverage"]["cloud_excluded"] = len(evidence) - len(shareable)
-        if not shareable:
-            result["answer"] = (
-                "Local evidence is available below. Enable cloud sharing for selected sources to generate an answer."
-            )
-            result["abstain"] = True
-            return result
-        output = ModelProvider(self.store).generate("answer", shareable, question=q)
+        provider = ModelProvider(self.store)
+        if provider.is_local():
+            shareable = evidence
+            result["coverage"]["cloud_excluded"] = 0
+        else:
+            allowed = set(self.store.settings()["cloud_sources"])
+            shareable = [e for e in evidence if e["event_type"] in allowed]
+            result["coverage"]["cloud_excluded"] = len(evidence) - len(shareable)
+            if not shareable:
+                result["answer"] = (
+                    "Local evidence is available below. Enable cloud sharing for selected sources "
+                    "or configure a local LLM (e.g. QAREEN_LLM_PROVIDER=ollama) to generate an answer."
+                )
+                result["abstain"] = True
+                return result
+        output = provider.generate("answer", shareable, question=q)
         result["answer"] = output["content"]
         result["abstain"] = output["abstain"]
         result["evidence_ids"] = output["evidence_ids"]
@@ -282,7 +295,36 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/event":
                 result = self.app.store.get_event(int(params["id"]))
             elif path == "/api/stats":
-                result = dict(self.app.store.stats(), health=self.app.health)
+                result = dict(
+                    self.app.store.stats(),
+                    health=self.app.health,
+                    llm=ModelProvider(self.app.store).describe(),
+                    vector_cache=cache_for(self.app.store).stats(),
+                    active_streams=self.app.bus.active_count(),
+                )
+            elif path == "/api/insights":
+                result = self.app.store.insights(params.get("days", 14))
+            elif path == "/api/audit":
+                result = self.app.store.audit_log(params.get("limit", 50))
+            elif path == "/api/sessions":
+                result = reconstruct_sessions(
+                    self.app.store,
+                    gap_minutes=params.get("gap", 15),
+                    limit=params.get("limit", 20),
+                )
+            elif path == "/api/incident":
+                result = correlate_incident(
+                    self.app.store,
+                    params["event_id"],
+                    window_minutes=params.get("window", 20),
+                )
+            elif path == "/api/outcomes":
+                eid = params.get("event_id")
+                result = self.app.store.list_outcomes(
+                    event_id=int(eid) if eid else None, limit=params.get("limit", 50)
+                )
+            elif path == "/api/stream":
+                return self.stream_events()
             elif path == "/api/settings":
                 result = self.app.store.settings()
             elif path == "/api/proposals":
@@ -295,6 +337,7 @@ class Handler(BaseHTTPRequestHandler):
                     params.get("k", 12),
                     params.get("source", ""),
                     params.get("app", ""),
+                    diversity=float(params.get("diversity", 0.0) or 0.0),
                 )
             elif path == "/api/export":
                 result = {"events": []}
@@ -327,8 +370,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Chunked requests unsupported")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 256000:
-                return self.reply(413, {"error": "Body must contain 1–256000 bytes"})
+            max_len = 8000000 if path == "/api/backup/restore" else 256000
+            if not 0 < length <= max_len:
+                return self.reply(413, {"error": f"Body must contain 1–{max_len} bytes"})
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 raise ValueError("Use application/json")
             body = json.loads(self.rfile.read(length))
@@ -342,6 +386,8 @@ class Handler(BaseHTTPRequestHandler):
                 ) not in {"chatgpt", "whatsapp", "google-meet"}:
                     raise ValueError("Ingestion token only permits browser companion sources")
                 result = self.app.store.ingest(body)
+                if not result.get("duplicate"):
+                    self.app.bus.publish("event_ingested", {"id": result.get("id")})
             elif path == "/embed":
                 texts = body.get("texts", [])
                 if not isinstance(texts, list) or not texts:
@@ -357,6 +403,7 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("app", ""),
                     body.get("start"),
                     body.get("end"),
+                    diversity=float(body.get("diversity", 0.0) or 0.0),
                 )
             elif path == "/wiki-search":
                 result = self.app.wiki(body.get("query", ""), body.get("k", 3))
@@ -364,6 +411,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.app.ask(body)
             elif path == "/api/settings":
                 result = self.app.store.update_settings(body)
+                self.app.bus.publish("settings_updated", {})
             elif path == "/api/delete":
                 if body.get("all") is not True and "ids" not in body and not body.get("before"):
                     raise ValueError("Specify ids, before, or all=true")
@@ -378,8 +426,6 @@ class Handler(BaseHTTPRequestHandler):
                         if not session.is_symlink():
                             session.unlink()
                     # Remove legacy plaintext derived copies after stopping old services.
-                    import shutil
-
                     legacy = Path.home() / ".qareen_event_index"
                     if legacy.is_dir() and not legacy.is_symlink():
                         shutil.rmtree(legacy)
@@ -387,18 +433,37 @@ class Handler(BaseHTTPRequestHandler):
                     if log.is_file() and not log.is_symlink():
                         log.unlink()
                 result = {"deleted": self.app.store.delete(body.get("ids"), body.get("before"))}
+                self.app.bus.publish("deleted", result)
             elif path == "/api/proposals/create":
                 result = self.app.proposals.create(body["event_id"], body.get("type", "reply"))
+                self.app.bus.publish("proposal_updated", {"id": result["id"]})
             elif path == "/api/proposals/decide":
                 result = self.app.proposals.decide(
                     body["id"], body["revision"], body["decision"], body.get("content")
                 )
+                self.app.bus.publish("proposal_updated", {"id": result["id"]})
             elif path == "/api/proposals/export":
                 result = self.app.gmail.export_draft(
                     self.app.proposals, body["id"], body["revision"]
                 )
+                self.app.bus.publish("proposal_updated", {"id": body["id"]})
+            elif path == "/api/outcomes":
+                result = self.app.store.record_outcome(
+                    body["event_id"],
+                    body["status"],
+                    body["resolution_note"],
+                    body.get("proposal_id"),
+                )
+                self.app.bus.publish("outcome_recorded", {"id": result["id"]})
+            elif path == "/api/backup/export":
+                result = export_vault(self.app.store, body["passphrase"])
+            elif path == "/api/backup/restore":
+                result = restore_vault(self.app.store, body["vault"], body["passphrase"])
+                self.app.bus.publish("event_ingested", result)
             elif path == "/api/gmail/sync":
                 result = {"added": self.app.gmail.sync()}
+                if result["added"]:
+                    self.app.bus.publish("event_ingested", result)
             elif path == "/api/migrate":
                 result = {"migrated": self.app.store.migrate_legacy(body["timezone"])}
             else:
@@ -408,6 +473,35 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": str(error)})
         except Exception as error:
             self.reply(503, {"error": type(error).__name__, "retryable": True})
+
+    def stream_events(self):
+        sub = self.app.bus.subscribe()
+        if sub is None:
+            return self.reply(503, {"error": "Too many concurrent event streams"})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.connection.settimeout(None)
+        try:
+            self.wfile.write(b'event: connected\ndata: {"status":"ok"}\n\n')
+            self.wfile.flush()
+            while not self.app.stop_event.is_set():
+                try:
+                    frame = sub.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if frame is None:
+                    break
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.app.bus.unsubscribe(sub)
 
     def static(self, path):
         names = {
@@ -497,6 +591,7 @@ def firefox_tabs():
 def run():
     parser = argparse.ArgumentParser()
     parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2846)
     args = parser.parse_args()
     from qareen_dotenv import load_dotenv
@@ -504,7 +599,7 @@ def run():
     load_dotenv()
     os.umask(0o077)
     app = Service(demo=args.demo)
-    server = BoundedHTTPServer(("127.0.0.1", args.port), app)
+    server = BoundedHTTPServer((args.host, args.port), app)
     # Per-user OS lock; no import-time PID writes, no signaling arbitrary PIDs.
     import fcntl
 

@@ -28,17 +28,74 @@ def main():
     initialize_chunks(store)
     now = dt.datetime.now(dt.timezone.utc)
     records = [
-        ("command", "terminal", "Observed shell history: go test ./... (exit status unknown)"),
-        ("file", "editor", "Edited the SQLite cursor migration in collector_storage.go"),
+        (
+            "command",
+            "zsh",
+            now - dt.timedelta(days=3, hours=4),
+            "Observed shell history: go test -race ./... (exit status unknown)",
+        ),
+        (
+            "history",
+            "firefox",
+            now - dt.timedelta(days=3, hours=2),
+            "Visited SQLite WAL mode and FTS5 external-content triggers documentation",
+        ),
+        (
+            "file",
+            "nvim",
+            now - dt.timedelta(days=2, hours=5),
+            "Edited qareen_core/retrieval.py to add reciprocal-rank fusion scoring",
+        ),
+        (
+            "command",
+            "zsh",
+            now - dt.timedelta(days=2, hours=3),
+            "Observed shell history: systemctl --user restart qareen-embedding.service",
+        ),
+        (
+            "error",
+            "nginx.service",
+            now - dt.timedelta(days=1, hours=6),
+            "Synthetic incident: upstream prematurely closed connection (502 Bad Gateway)",
+        ),
+        (
+            "chatgpt",
+            "Project notes",
+            now - dt.timedelta(days=1, hours=4),
+            "Compared lexical FTS5 retrieval and normalized MiniLM chunk vector search",
+        ),
+        (
+            "command",
+            "terminal",
+            now - dt.timedelta(hours=5),
+            "Observed shell history: go test ./... (exit status unknown)",
+        ),
+        (
+            "file",
+            "editor",
+            now - dt.timedelta(hours=4),
+            "Edited the SQLite cursor migration in collector_storage.go",
+        ),
         (
             "error",
             "example.service",
+            now - dt.timedelta(hours=3),
             "Synthetic incident: database is locked while processing a batch",
         ),
-        ("chatgpt", "Project notes", "Compared lexical retrieval and normalized vector search"),
-        ("whatsapp", "demo-contact", "Can you review the project notes when you have time?"),
+        (
+            "chatgpt",
+            "Project notes",
+            now - dt.timedelta(hours=2),
+            "Reviewed idempotent Gmail draft export timeout reconciliation design",
+        ),
+        (
+            "whatsapp",
+            "demo-contact",
+            now - dt.timedelta(hours=1),
+            "Can you review the project notes when you have time?",
+        ),
     ]
-    for i, (source, app, content) in enumerate(records):
+    for i, (source, app, occurred_at, content) in enumerate(records):
         result = store.ingest(
             {
                 "event_type": source,
@@ -48,7 +105,7 @@ def main():
                 "conversation_id": "demo-thread" if source == "whatsapp" else "",
                 "direction": "incoming" if source == "whatsapp" else "unknown",
                 "content": content,
-                "occurred_at": (now - dt.timedelta(hours=5 - i)).isoformat(),
+                "occurred_at": occurred_at.isoformat(),
                 "metadata": {"synthetic": True},
             }
         )

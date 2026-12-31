@@ -1,0 +1,29 @@
+{
+  "fixture": "multi-source ablation (lexical, temporal, source-scoped, chunked) with hash demo vectors",
+  "corpus_events": 612,
+  "queries": 11,
+  "embeddings": "demo-hash-v1",
+  "strategies": {
+    "fts_only": {
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.9394,
+      "ndcg_at_5": 0.9545,
+      "p50_ms": 3.93,
+      "p95_ms": 6.38
+    },
+    "vector_only": {
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "ndcg_at_5": 1.0,
+      "p50_ms": 22.6,
+      "p95_ms": 41.12
+    },
+    "hybrid": {
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "ndcg_at_5": 1.0,
+      "p50_ms": 22.4,
+      "p95_ms": 27.03
+    }
+  }
+}

@@ -1,9 +1,159 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qareen · Local memory</title><link rel="stylesheet" href="/dashboard/style.css"></head><body>
-<header><a href="/">Qareen <span>local memory</span></a><button id="refresh">Refresh</button><button id="lock">Lock</button></header>
-<main><section id="unlock"><h1>Your memory, under your control.</h1><p>Connect to your local service with the admin token from <code>qareen token admin</code>. The token stays in this tab’s session.</p><form id="login"><input id="token" type="password" placeholder="Admin token" aria-label="Admin token" required autocomplete="off"><button>Unlock</button></form></section>
-<p id="notice" role="status" aria-live="polite"></p><div id="workspace" hidden>
-<nav><button data-panel="timeline">Memory</button><button data-panel="inbox">Proposals</button><button data-panel="settings">Privacy & health</button></nav>
-<section id="timeline" class="panel"><h1>Ask your memory</h1><p>Answers cite captured events. Incomplete capture is shown as incomplete evidence.</p><form id="ask"><input id="query" required placeholder="What did I work on yesterday?" aria-label="Question"><button>Ask</button><button type="button" id="search">Search locally</button></form><pre id="answer"></pre><p id="coverage"></p><div class="filters"><label>Source <select id="source"><option value="">All sources</option></select></label><label>App <select id="app"><option value="">All apps</option></select></label><button id="timeline-load">Latest events</button></div><div id="events"></div><button id="more">Load more</button></section>
-<section id="inbox" class="panel" hidden><h1>Review proposals</h1><p>Editing resets approval. Gmail export creates a draft only. Qareen never sends messages or runs proposed commands.</p><div id="proposals"></div></section>
-<section id="settings" class="panel" hidden><h1>Privacy & health</h1><form id="preferences"><p><label><input id="paused" type="checkbox"> Pause all collection</label></p><p><label><input id="auto_proposals" type="checkbox"> Generate proposals for new eligible mail and errors</label></p><p><label><input id="gmail_enabled" type="checkbox"> Enable configured Gmail connector</label></p><div id="source-settings"></div><div class="grid"><label>Keep events (days)<input id="retention_days" type="number" min="1" max="3650"></label><label>Daily model calls<input id="daily_call_limit" type="number" min="0" max="1000"></label><label>Timezone<input id="timezone" placeholder="Asia/Karachi"></label><label>Gmail label<input id="gmail_label"></label></div><label>Writing preferences (JSON)<textarea id="writing" rows="4"></textarea></label><button>Save settings</button></form><p>Cloud sharing starts disabled. Selected sources, your question, approved writing examples, and preferences may be sent to Groq when generation runs. Redaction is best effort. Local storage is not encrypted.</p><button id="gmail-sync">Sync Gmail now</button><button id="export">Export local events</button><button id="delete-all" class="danger">Delete all local events & proposals</button><h2>Service status</h2><pre id="health"></pre></section>
-</div></main><footer>Capture → evidence → draft → your review</footer><script src="/dashboard/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Qareen · Local memory</title>
+  <link rel="stylesheet" href="/dashboard/style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Qareen <span>local memory</span></a>
+    <div class="header-actions">
+      <span id="stream-pill" class="pill" hidden></span>
+      <span id="llm-pill" class="pill" hidden></span>
+      <button id="refresh">Refresh</button>
+      <button id="lock">Lock</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="unlock" class="card unlock-card">
+      <h1>Your memory, under your control.</h1>
+      <p>Connect to your local service with the admin token from <code>qareen token admin</code>. The token stays in this tab’s session.</p>
+      <form id="login">
+        <input id="token" type="password" placeholder="Admin token" aria-label="Admin token" required autocomplete="off">
+        <button class="primary">Unlock</button>
+      </form>
+    </section>
+
+    <p id="notice" role="status" aria-live="polite"></p>
+
+    <div id="workspace" hidden>
+      <section id="kpi-strip" class="kpi-grid" aria-label="Overview metrics"></section>
+
+      <nav class="tabs" role="tablist">
+        <button data-panel="timeline" class="tab active">Memory</button>
+        <button data-panel="sessions" class="tab">Sessions</button>
+        <button data-panel="inbox" class="tab">Proposals</button>
+        <button data-panel="settings" class="tab">Privacy &amp; health</button>
+      </nav>
+
+      <section id="timeline" class="panel">
+        <div class="panel-head">
+          <h1>Ask your memory</h1>
+          <p>Answers cite captured events. Incomplete capture is shown as incomplete evidence. Press <kbd>/</kbd> to focus search.</p>
+        </div>
+        <form id="ask">
+          <input id="query" required placeholder="What did I work on yesterday? (e.g. SQLite, go test, yesterday morning)" aria-label="Question">
+          <button class="primary">Ask</button>
+          <button type="button" id="search">Search locally</button>
+        </form>
+        <pre id="answer"></pre>
+        <div id="coverage" class="coverage-bar" aria-live="polite"></div>
+
+        <div class="filters">
+          <label>Source
+            <select id="source"><option value="">All sources</option></select>
+          </label>
+          <label>App
+            <select id="app"><option value="">All apps</option></select>
+          </label>
+          <label class="toggle"><input id="mmr-toggle" type="checkbox"> Diverse results (MMR)</label>
+          <button id="timeline-load">Latest events</button>
+        </div>
+
+        <div id="events"></div>
+        <button id="more" hidden>Load more</button>
+      </section>
+
+      <section id="sessions" class="panel" hidden>
+        <div class="panel-head">
+          <h1>Work sessions</h1>
+          <p>Chronological activity clustered by 15-minute inactivity gaps. Sessions containing system errors are highlighted.</p>
+        </div>
+        <div id="session-list"></div>
+      </section>
+
+      <section id="inbox" class="panel" hidden>
+        <div class="panel-head">
+          <h1>Review proposals</h1>
+          <p>Editing resets approval. Gmail export creates a draft only. Qareen never sends messages or runs proposed commands.</p>
+        </div>
+        <div id="proposals"></div>
+      </section>
+
+      <section id="settings" class="panel" hidden>
+        <div class="panel-head">
+          <h1>Privacy &amp; health</h1>
+          <p>Cloud sharing starts disabled. Configure a local LLM (e.g. <code>QAREEN_LLM_PROVIDER=ollama</code>) for zero cloud egress, or opt in per source below.</p>
+        </div>
+
+        <div class="insights-grid">
+          <section class="card">
+            <h2>Activity (last 14 days)</h2>
+            <div id="daily-chart" class="spark-chart"></div>
+          </section>
+          <section class="card">
+            <h2>Events by source</h2>
+            <div id="source-chart" class="bar-list"></div>
+          </section>
+        </div>
+
+        <section class="card">
+          <h2>Proposal audit trail</h2>
+          <p class="subtle">Immutable local record of proposal creation, edits, approvals, rejections, and draft exports.</p>
+          <div id="audit-log" class="audit-list"></div>
+        </section>
+
+        <section class="card">
+          <h2>Collection &amp; privacy controls</h2>
+          <form id="preferences">
+            <div class="toggles">
+              <label class="toggle"><input id="paused" type="checkbox"> Pause all collection</label>
+              <label class="toggle"><input id="auto_proposals" type="checkbox"> Generate proposals for new eligible mail and errors</label>
+              <label class="toggle"><input id="gmail_enabled" type="checkbox"> Enable configured Gmail connector</label>
+            </div>
+            <div id="source-settings"></div>
+            <div class="grid">
+              <label>Keep events (days)<input id="retention_days" type="number" min="1" max="3650"></label>
+              <label>Daily model calls<input id="daily_call_limit" type="number" min="0" max="1000"></label>
+              <label>Timezone<input id="timezone" placeholder="Asia/Karachi"></label>
+              <label>Gmail label<input id="gmail_label"></label>
+            </div>
+            <label>Writing preferences (JSON)<textarea id="writing" rows="4"></textarea></label>
+            <button class="primary">Save settings</button>
+          </form>
+          <p class="subtle">Selected sources, your question, approved writing examples, and preferences may be sent to a configured remote provider when generation runs. Redaction is best effort. Local storage is not encrypted.</p>
+          <div class="action-row">
+            <button id="gmail-sync">Sync Gmail now</button>
+            <button id="export">Export local events</button>
+            <button id="delete-all" class="danger">Delete all local events &amp; proposals</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Encrypted backup vault (AES-256-GCM + scrypt)</h2>
+          <p class="subtle">Export all local events and verified outcomes as a passphrase-encrypted <code>.qareen-vault</code> file, or restore a vault idempotently. Passphrases are never stored or logged.</p>
+          <div class="grid">
+            <label>Vault passphrase (min 8 chars)<input id="vault-pass" type="password" autocomplete="off" placeholder="Enter strong passphrase"></label>
+            <label>Restore vault file<input id="vault-file" type="file" accept=".json,.qareen-vault"></label>
+          </div>
+          <div class="action-row">
+            <button id="vault-export" class="primary">Export encrypted vault</button>
+            <button id="vault-restore">Restore encrypted vault</button>
+          </div>
+        </section>
+
+        <details class="card">
+          <summary>Raw service diagnostics (JSON)</summary>
+          <pre id="health"></pre>
+        </details>
+      </section>
+    </div>
+  </main>
+
+  <footer>Capture → evidence → draft → your review</footer>
+  <script src="/dashboard/app.js"></script>
+</body>
+</html>

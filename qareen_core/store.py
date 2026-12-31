@@ -94,6 +94,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,kind TEXT,event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,status TEXT DEFAULT 'pending',attempts INTEGER DEFAULT 0,next_attempt_at TEXT,lease_until TEXT,last_error TEXT,UNIQUE(kind,event_id));
                 CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,type TEXT,source_refs TEXT NOT NULL,recipient_ids TEXT NOT NULL,content TEXT NOT NULL,revision INTEGER DEFAULT 1,status TEXT DEFAULT 'proposed',created_at TEXT,expires_at TEXT,provider_draft_id TEXT,export_state TEXT,context_version TEXT);
                 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY,proposal_id TEXT REFERENCES proposals(id) ON DELETE CASCADE,decision TEXT,final_text TEXT,reason TEXT,created_at TEXT);
+                CREATE TABLE IF NOT EXISTS outcomes(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,proposal_id TEXT REFERENCES proposals(id) ON DELETE SET NULL,status TEXT NOT NULL,resolution_note TEXT NOT NULL,verified_at TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_outcomes_event ON outcomes(event_id);
                 CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY,action TEXT,object_id TEXT,revision INTEGER,timestamp TEXT,outcome TEXT);
                 CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY,day TEXT,kind TEXT,input_tokens INTEGER DEFAULT 0,output_tokens INTEGER DEFAULT 0,latency_ms INTEGER DEFAULT 0,status TEXT);
                 CREATE TABLE IF NOT EXISTS migration_state(key TEXT PRIMARY KEY,value TEXT);
@@ -389,6 +391,129 @@ class Store:
                     )
                 ],
             }
+
+    def insights(self, days=14):
+        days = max(1, min(int(days), 90))
+        today = utcnow()[:10]
+        settings = self.settings()
+        with self.lock:
+            db = self.db
+            total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+            emb_counts = {
+                r["embedding_status"]: r["count"]
+                for r in db.execute(
+                    "SELECT coalesce(embedding_status,'pending') AS embedding_status, count(*) AS count FROM events GROUP BY embedding_status"
+                )
+            }
+            ready = emb_counts.get("ready", 0)
+            daily = [
+                {"day": r["day"], "count": r["count"]}
+                for r in db.execute(
+                    "SELECT substr(timestamp,1,10) AS day, count(*) AS count FROM events "
+                    "WHERE timestamp >= date('now', ?) GROUP BY day ORDER BY day ASC",
+                    (f"-{days} days",),
+                )
+            ]
+            by_source = [
+                {"source": r["event_type"], "count": r["count"]}
+                for r in db.execute(
+                    "SELECT event_type, count(*) AS count FROM events GROUP BY event_type ORDER BY count DESC"
+                )
+            ]
+            prop_counts = {
+                r["status"]: r["count"]
+                for r in db.execute(
+                    "SELECT status, count(*) AS count FROM proposals GROUP BY status"
+                )
+            }
+            today_calls = db.execute("SELECT count(*) FROM usage WHERE day=?", (today,)).fetchone()[
+                0
+            ]
+            usage_agg = db.execute(
+                "SELECT coalesce(sum(input_tokens),0), coalesce(sum(output_tokens),0), "
+                "coalesce(avg(CASE WHEN status='ok' AND latency_ms>0 THEN latency_ms END),0) FROM usage"
+            ).fetchone()
+            return {
+                "daily_activity": daily,
+                "by_source": by_source,
+                "embedding_coverage": {
+                    "total": total,
+                    "ready": ready,
+                    "pending": emb_counts.get("pending", 0),
+                    "retry": emb_counts.get("retry", 0),
+                    "percent_ready": round((ready / total) * 100, 1) if total else 100.0,
+                },
+                "proposals": {
+                    "total": sum(prop_counts.values()),
+                    "proposed": prop_counts.get("proposed", 0),
+                    "approved": prop_counts.get("approved", 0),
+                    "rejected": prop_counts.get("rejected", 0),
+                    "expired": prop_counts.get("expired", 0),
+                    "exported": prop_counts.get("exported", 0),
+                },
+                "budget": {
+                    "today_calls": today_calls,
+                    "daily_call_limit": settings["daily_call_limit"],
+                    "total_input_tokens": int(usage_agg[0]),
+                    "total_output_tokens": int(usage_agg[1]),
+                    "avg_latency_ms": round(float(usage_agg[2]), 1),
+                },
+            }
+
+    def audit_log(self, limit=50):
+        limit = max(1, min(int(limit), 200))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id,action,object_id,revision,timestamp,outcome FROM audit_events ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return {"events": [dict(r) for r in rows]}
+
+    def record_outcome(self, event_id, status, resolution_note, proposal_id=None):
+        if status not in {"resolved", "partial", "unresolved"}:
+            raise ValueError("Outcome status must be resolved, partial, or unresolved")
+        note = redact(str(resolution_note or "")).strip()
+        if not note or len(note) > 4000:
+            raise ValueError("Resolution note must contain 1–4000 characters")
+        eid = int(event_id)
+        if not self.get_event(eid):
+            raise ValueError("Event not found")
+        now = utcnow()
+        with self.transaction() as db:
+            if proposal_id is not None:
+                exists = db.execute("SELECT 1 FROM proposals WHERE id=?", (proposal_id,)).fetchone()
+                if not exists:
+                    raise ValueError("Proposal not found")
+            oid = db.execute(
+                "INSERT INTO outcomes(event_id,proposal_id,status,resolution_note,verified_at) VALUES(?,?,?,?,?)",
+                (eid, proposal_id, status, note, now),
+            ).lastrowid
+            db.execute(
+                "INSERT INTO audit_events(action,object_id,revision,timestamp,outcome) VALUES(?,?,?,?,?)",
+                ("outcome", str(proposal_id or f"event:{eid}"), 0, now, status),
+            )
+        return {
+            "id": oid,
+            "event_id": eid,
+            "proposal_id": proposal_id,
+            "status": status,
+            "resolution_note": note,
+            "verified_at": now,
+        }
+
+    def list_outcomes(self, event_id=None, limit=50):
+        limit = max(1, min(int(limit), 200))
+        with self.lock:
+            if event_id is not None:
+                rows = self.db.execute(
+                    "SELECT * FROM outcomes WHERE event_id=? ORDER BY id DESC LIMIT ?",
+                    (int(event_id), limit),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT * FROM outcomes ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return {"outcomes": [dict(r) for r in rows]}
 
     def recover_exports(self):
         # Single service instance: an interrupted create must reconcile, never blindly repeat.

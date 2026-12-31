@@ -4,29 +4,106 @@ import json
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
 from .config import redact
 from .store import utcnow
 
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEFAULT_ENDPOINTS = {
+    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "ollama": ("http://127.0.0.1:11434/v1", "llama3.2"),
+    "openai_compatible": ("", "local-model"),
+}
+
+
+def is_local_endpoint(url):
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in LOCAL_HOSTS
+
 
 class ModelProvider:
-    """Bounded text/JSON generation. No tools, shell, send or execution interface."""
+    """Bounded text/JSON generation (Groq, local Ollama, or OpenAI-compatible).
 
-    def __init__(self, store):
+    No tools, shell, send or execution interface exists. Remote endpoints require
+    explicit HTTPS, API key, and per-source cloud_sources opt-in. Loopback endpoints
+    (e.g. local Ollama) run with zero cloud egress while keeping budgets, redaction,
+    and strict JSON citation validation.
+    """
+
+    def __init__(self, store, urlopen=None):
         self.store = store
+        self._urlopen = urlopen or urllib.request.urlopen
+
+    def _resolve_config(self):
+        provider = os.getenv("QAREEN_LLM_PROVIDER", "groq").strip().lower() or "groq"
+        if provider not in DEFAULT_ENDPOINTS:
+            raise ValueError(
+                f"Unknown QAREEN_LLM_PROVIDER '{provider}'; expected one of: "
+                + ", ".join(sorted(DEFAULT_ENDPOINTS))
+            )
+        default_base, default_model = DEFAULT_ENDPOINTS[provider]
+        base_url = (os.getenv("QAREEN_LLM_BASE_URL", "") or default_base).strip().rstrip("/")
+        if not base_url:
+            raise ValueError("QAREEN_LLM_BASE_URL is required for openai_compatible provider")
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Invalid QAREEN_LLM_BASE_URL")
+        local = is_local_endpoint(base_url)
+        if not local and parsed.scheme != "https":
+            raise ValueError("Remote LLM endpoints must use https://")
+        endpoint = (
+            base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
+        )
+        model = (os.getenv("QAREEN_LLM_MODEL", "") or default_model).strip()
+        key = os.getenv("QAREEN_LLM_API_KEY", "").strip()
+        if provider == "groq" and not key:
+            key = os.getenv("GROQ_API_KEY", "").strip()
+        return {
+            "provider": provider,
+            "endpoint": endpoint,
+            "model": model,
+            "api_key": key,
+            "local": local,
+        }
+
+    def is_local(self):
+        try:
+            return self._resolve_config()["local"]
+        except ValueError:
+            return False
+
+    def describe(self):
+        try:
+            cfg = self._resolve_config()
+            return {
+                "provider": cfg["provider"],
+                "model": cfg["model"],
+                "local": cfg["local"],
+                "configured": cfg["local"] or bool(cfg["api_key"]),
+            }
+        except ValueError as error:
+            return {
+                "provider": os.getenv("QAREEN_LLM_PROVIDER", "groq"),
+                "model": "",
+                "local": False,
+                "configured": False,
+                "error": str(error),
+            }
 
     def generate(self, task, evidence, examples=None, question=""):
         settings = self.store.settings()
-        allowed = set(settings["cloud_sources"])
-        if any(e["event_type"] not in allowed for e in evidence):
-            raise ValueError("Cloud sharing is disabled for one or more evidence sources")
+        cfg = self._resolve_config()
+        if not cfg["local"]:
+            allowed = set(settings["cloud_sources"])
+            if any(e["event_type"] not in allowed for e in evidence):
+                raise ValueError("Cloud sharing is disabled for one or more evidence sources")
+            if not cfg["api_key"]:
+                key_name = "GROQ_API_KEY" if cfg["provider"] == "groq" else "QAREEN_LLM_API_KEY"
+                raise ValueError(f"{key_name} is not configured")
         examples = examples or []
-        # Defaults are cloud-off. Operator must configure this explicitly.
-        key = os.getenv("GROQ_API_KEY", "")
-        if not key:
-            raise ValueError("GROQ_API_KEY is not configured")
         day = utcnow()[:10]
         with self.store.transaction() as db:
             count = db.execute("SELECT count(*) FROM usage WHERE day=?", (day,)).fetchone()[0]
@@ -68,7 +145,7 @@ class ModelProvider:
             "Do not make commitments unsupported by evidence. No tools are available."
         )
         payload = {
-            "model": os.getenv("QAREEN_LLM_MODEL", "llama-3.3-70b-versatile"),
+            "model": cfg["model"],
             "temperature": 0.2,
             "max_tokens": 1600,
             "response_format": {"type": "json_object"},
@@ -77,13 +154,16 @@ class ModelProvider:
                 {"role": "user", "content": json.dumps(prompt)},
             ],
         }
+        headers = {"Content-Type": "application/json"}
+        if cfg["api_key"]:
+            headers["Authorization"] = "Bearer " + cfg["api_key"]
         request = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
+            cfg["endpoint"],
             data=json.dumps(payload).encode(),
-            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with self._urlopen(request, timeout=45) as response:
                 raw = response.read(1000001)
                 if len(raw) > 1000000:
                     raise ValueError("Model response exceeded limit")
@@ -168,10 +248,11 @@ class Proposals:
             json.dumps([(e["id"], e["content"]) for e in evidence]).encode()
         ).hexdigest()
         allowed = set(self.store.settings()["cloud_sources"])
+        local_mode = getattr(self.provider, "is_local", lambda: False)()
         examples = []
         for row in rows:
             origins = [self.store.get_event(i) for i in json.loads(row[1])]
-            if origins and all(e and e["event_type"] in allowed for e in origins):
+            if origins and (local_mode or all(e and e["event_type"] in allowed for e in origins)):
                 examples.append(row[0])
         result = self.provider.generate(kind, evidence, examples)
         pid = str(uuid.uuid4())

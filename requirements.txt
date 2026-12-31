@@ -1,3 +1,4 @@
-# Lightweight local service, CLI, and deterministic demo.
+# Lightweight local service, CLI, encrypted backup vault, and deterministic demo.
 requests==2.32.5
 lz4==4.4.5
+cryptography==51.0.1
